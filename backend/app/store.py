@@ -15,6 +15,11 @@ class Store:
         self.path = Path(os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.active = ContextVar("workbench_transaction", default=None)
+        self.initialize()
+
+    def initialize(self):
+        """Create the module table and load seed rows; safe to call repeatedly."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self.connect()) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
@@ -30,20 +35,41 @@ class Store:
     def connect(self):
         return sqlite3.connect(self.path, timeout=10)
 
+    def ensure_module(self, name: str, rows: list[dict] | None = None) -> None:
+        """Create a durable table for a dedicated domain module (e.g. signing)."""
+        with closing(self.connect()) as db, db:
+            db.execute(
+                "INSERT OR IGNORE INTO modules VALUES (?,?)",
+                (name, json.dumps(rows or [], ensure_ascii=False)),
+            )
+
     @contextmanager
-    def edit(self, module):
+    def edit_many(self, modules: list[str]):
+        """One write transaction over several modules.
+
+        A signing decision touches the work item, its idempotency journal,
+        the enablement list and the protocol row; they must commit together.
+        """
+        modules = list(dict.fromkeys(modules))
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            records = {name: self.read(db, name) for name in modules}
+            token = self.active.set((db, records))
             try:
-                yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                yield records
+                for name, rows in records.items():
+                    db.execute(
+                        "INSERT INTO modules (name, records) VALUES (?,?) "
+                        "ON CONFLICT(name) DO UPDATE SET records=excluded.records",
+                        (name, json.dumps(rows, ensure_ascii=False)),
+                    )
             finally:
                 self.active.reset(token)
+
+    @contextmanager
+    def edit(self, module):
+        with self.edit_many([module]) as records:
+            yield records[module]
 
     @staticmethod
     def read(db, module):
@@ -54,12 +80,13 @@ class Store:
 
     def module_names(self):
         return sorted(SEED_ROWS)
-
     def rows(self, module):
         active = self.active.get()
         if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+            db, records = active
+            if module not in records:
+                records[module] = self.read(db, module)
+            return records[module]
         with closing(self.connect()) as db:
             return self.read(db, module)
 

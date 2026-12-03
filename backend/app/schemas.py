@@ -19,6 +19,11 @@ class ActionResult(BaseModel):
     ok: bool
     message: str
     entry: dict[str, Any] | None = None
+    code: str | None = None
+    data: dict[str, Any] | None = None
+
+    # 审签接口把业务对象放进具名字段，模型允许额外键，方便前端直接取用。
+    model_config = {"extra": "allow"}
 
 
 class EntryPayload(BaseModel):
